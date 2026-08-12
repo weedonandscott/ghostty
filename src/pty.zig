@@ -335,7 +335,7 @@ const WindowsPty = struct {
     in_pipe: windows.HANDLE,
     out_pipe_pty: windows.HANDLE,
     in_pipe_pty: windows.HANDLE,
-    pseudo_console: windows.HPCON,
+    pseudo_console: windows.exp.conpty.PseudoConsole,
     size: winsize,
 
     pub const OpenError = error{Unexpected};
@@ -441,17 +441,24 @@ const WindowsPty = struct {
         try SetHandleInformation.f(pty.out_pipe);
         try SetHandleInformation.f(pty.out_pipe_pty);
 
-        const result = windows.exp.kernel32.CreatePseudoConsole(
+        const result = windows.exp.conpty.CreatePseudoConsole(
             .{ .X = @intCast(size.ws_col), .Y = @intCast(size.ws_row) },
             pty.in_pipe_pty,
             pty.out_pipe_pty,
             0,
             &pty.pseudo_console,
         );
-        if (result != windows.S_OK) return error.Unexpected;
+        if (result != windows.S_OK) {
+            log.warn("CreatePseudoConsole failed hr=0x{X:0>8}", .{windows.exp.conpty.errorCode(result)});
+            return error.Unexpected;
+        }
 
         pty.size = size;
         return pty;
+    }
+
+    pub fn childSpawned(self: Pty) void {
+        windows.exp.conpty.releaseReference(self.pseudo_console);
     }
 
     pub fn deinit(self: *Pty) void {
@@ -459,7 +466,7 @@ const WindowsPty = struct {
         _ = windows.exp.kernel32.CloseHandle(self.in_pipe);
         _ = windows.exp.kernel32.CloseHandle(self.out_pipe_pty);
         _ = windows.exp.kernel32.CloseHandle(self.out_pipe);
-        _ = windows.exp.kernel32.ClosePseudoConsole(self.pseudo_console);
+        windows.exp.conpty.ClosePseudoConsole(self.pseudo_console);
         self.* = undefined;
     }
 
@@ -474,12 +481,15 @@ const WindowsPty = struct {
 
     /// Set the size of the pty.
     pub fn setSize(self: *Pty, size: winsize) SetSizeError!void {
-        const result = windows.exp.kernel32.ResizePseudoConsole(
+        const result = windows.exp.conpty.ResizePseudoConsole(
             self.pseudo_console,
             .{ .X = @intCast(size.ws_col), .Y = @intCast(size.ws_row) },
         );
 
-        if (result != windows.S_OK) return error.ResizeFailed;
+        if (result != windows.S_OK) {
+            log.warn("ResizePseudoConsole failed hr=0x{X:0>8}", .{windows.exp.conpty.errorCode(result)});
+            return error.ResizeFailed;
+        }
         self.size = size;
     }
 

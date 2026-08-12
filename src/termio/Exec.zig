@@ -1044,7 +1044,7 @@ const Subprocess = struct {
                 .handle = pty.slave,
                 .flags = .{ .nonblocking = false },
             },
-            .pseudo_console = if (builtin.target.os.tag == .windows) pty.pseudo_console else {},
+            .pseudo_console = if (builtin.target.os.tag == .windows) pty.pseudo_console.handle else {},
             .os_pre_exec = switch (comptime builtin.target.os.tag) {
                 .windows => null,
                 else => f: {
@@ -1087,6 +1087,7 @@ const Subprocess = struct {
             log.warn("error killing command during cleanup err={}", .{err});
         };
         log.info("started subcommand path={s} pid={?}", .{ self.args[0], cmd.pid });
+        if (comptime builtin.target.os.tag == .windows) pty.childSpawned();
 
         self.process = .{ .fork_exec = cmd };
         return switch (builtin.target.os.tag) {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const windows = std.os.windows;
+const global = @import("../global.zig");
 
 // NOTE: The Windows part of the Zig stdlib is currently in the process of
 // having most of its features removed, with the ultimate goal of switching to
@@ -21,9 +22,11 @@ pub const DWORD = windows.DWORD;
 pub const DWORD_PTR = windows.DWORD_PTR;
 pub const HANDLE = windows.HANDLE;
 pub const HINSTANCE = windows.HINSTANCE;
+pub const HMODULE = HINSTANCE;
 pub const HPCON = windows.LPVOID;
 pub const HRESULT = c_long;
 pub const LARGE_INTEGER = windows.LARGE_INTEGER;
+pub const LPCSTR = [*:0]const u8;
 pub const LPCWSTR = windows.LPCWSTR;
 pub const LPSTR = windows.LPSTR;
 pub const LPVOID = windows.LPVOID;
@@ -36,6 +39,7 @@ pub const ULONG_PTR = windows.ULONG_PTR;
 pub const UNICODE_STRING = windows.UNICODE_STRING;
 
 // Structs and opaque types
+pub const FARPROC = *opaque {};
 pub const LPPROC_THREAD_ATTRIBUTE_LIST = ?*anyopaque;
 pub const SECURITY_ATTRIBUTES = windows.SECURITY_ATTRIBUTES;
 pub const STARTF_USESTDHANDLES = windows.STARTF_USESTDHANDLES;
@@ -66,6 +70,7 @@ pub const STARTUPINFOEX = extern struct {
 
 // Well-known constant values
 pub const INFINITE = 4294967295;
+pub const INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
 pub const INVALID_HANDLE_VALUE = windows.INVALID_HANDLE_VALUE;
 pub const MAX_PATH = windows.MAX_PATH;
 pub const FALSE: windows.BOOL = .fromBool(false);
@@ -93,6 +98,8 @@ pub const FILE_SHARE_WRITE = 0x00000002;
 pub const FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020;
 pub const GENERIC_READ = 0x80000000;
 pub const HANDLE_FLAG_INHERIT = 0x00000001;
+pub const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
+pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
 pub const MEM_COMMIT = 0x1000;
 pub const MEM_RELEASE = 0x8000;
 pub const MEM_RESERVE = 0x2000;
@@ -143,18 +150,18 @@ pub const exp = struct {
             lpPipeAttributes: ?*const SECURITY_ATTRIBUTES,
             nSize: DWORD,
         ) callconv(.winapi) BOOL;
-        pub extern "kernel32" fn CreatePseudoConsole(
+        extern "kernel32" fn CreatePseudoConsole(
             size: COORD,
             hInput: HANDLE,
             hOutput: HANDLE,
             dwFlags: DWORD,
             phPC: *HPCON,
         ) callconv(.winapi) HRESULT;
-        pub extern "kernel32" fn ResizePseudoConsole(
+        extern "kernel32" fn ResizePseudoConsole(
             hPC: HPCON,
             size: COORD,
         ) callconv(.winapi) HRESULT;
-        pub extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
+        extern "kernel32" fn ClosePseudoConsole(hPC: HPCON) callconv(.winapi) void;
         pub extern "kernel32" fn InitializeProcThreadAttributeList(
             lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
             dwAttributeCount: DWORD,
@@ -274,6 +281,22 @@ pub const exp = struct {
             cchFilePath: DWORD,
             dwFlags: DWORD,
         ) callconv(.winapi) DWORD;
+        pub extern "kernel32" fn GetModuleFileNameW(
+            hModule: ?HMODULE,
+            lpFilename: [*]u16,
+            nSize: DWORD,
+        ) callconv(.winapi) DWORD;
+        pub extern "kernel32" fn LoadLibraryExW(
+            lpLibFileName: LPCWSTR,
+            hFile: ?HANDLE,
+            dwFlags: DWORD,
+        ) callconv(.winapi) ?HMODULE;
+        pub extern "kernel32" fn GetProcAddress(
+            hModule: HMODULE,
+            lpProcName: LPCSTR,
+        ) callconv(.winapi) ?FARPROC;
+        pub extern "kernel32" fn FreeLibrary(hModule: HMODULE) callconv(.winapi) BOOL;
+        pub extern "kernel32" fn GetFileAttributesW(lpFileName: LPCWSTR) callconv(.winapi) DWORD;
     };
     pub const ntdll = struct {
         pub extern "ntdll" fn NtCreateFile(
@@ -356,6 +379,172 @@ pub const exp = struct {
         ) callconv(.winapi) NTSTATUS;
         pub extern "ntdll" fn RtlWakeAddressSingle(Address: *const anyopaque) callconv(.winapi) void;
         pub extern "ntdll" fn RtlWakeAddressAll(Address: *const anyopaque) callconv(.winapi) void;
+    };
+
+    pub const conpty = struct {
+        const log = std.log.scoped(.conpty);
+
+        const Funcs = struct {
+            create: @TypeOf(&kernel32.CreatePseudoConsole),
+            resize: @TypeOf(&kernel32.ResizePseudoConsole),
+            close: @TypeOf(&kernel32.ClosePseudoConsole),
+            release: ?*const fn (hPC: HPCON) callconv(.winapi) HRESULT,
+        };
+
+        var funcs: Funcs = .{
+            .create = &kernel32.CreatePseudoConsole,
+            .resize = &kernel32.ResizePseudoConsole,
+            .close = &kernel32.ClosePseudoConsole,
+            .release = null,
+        };
+
+        var loaded: std.atomic.Value(bool) = .init(false);
+        var load_mutex: std.Io.Mutex = .init;
+
+        pub fn errorCode(result: HRESULT) u32 {
+            return @bitCast(result);
+        }
+
+        fn ensureLoaded() void {
+            if (loaded.load(.acquire)) return;
+            load_mutex.lockUncancelable(global.io());
+            defer load_mutex.unlock(global.io());
+            if (loaded.load(.monotonic)) return;
+            load();
+            loaded.store(true, .release);
+        }
+
+        fn load() void {
+            const module = loadBundledModule() orelse return;
+
+            const create = kernel32.GetProcAddress(module, "CreatePseudoConsole");
+            const resize = kernel32.GetProcAddress(module, "ResizePseudoConsole");
+            const close = kernel32.GetProcAddress(module, "ClosePseudoConsole");
+            if (create == null or resize == null or close == null) {
+                log.warn("bundled conpty.dll is missing exports, using the OS console host", .{});
+                _ = kernel32.FreeLibrary(module);
+                return;
+            }
+
+            const release = kernel32.GetProcAddress(module, "ConptyReleasePseudoConsole");
+
+            funcs = .{
+                .create = @ptrCast(@alignCast(create.?)),
+                .resize = @ptrCast(@alignCast(resize.?)),
+                .close = @ptrCast(@alignCast(close.?)),
+                .release = if (release) |r| @ptrCast(@alignCast(r)) else null,
+            };
+            log.info("using bundled conpty.dll", .{});
+        }
+
+        fn loadBundledModule() ?HMODULE {
+            const name = std.unicode.utf8ToUtf16LeStringLiteral("conpty.dll");
+
+            var buf: [4096:0]u16 = undefined;
+            const len = kernel32.GetModuleFileNameW(null, &buf, buf.len);
+            if (len == 0) {
+                log.warn("using the OS console host (no executable path)", .{});
+                return null;
+            }
+            if (len >= buf.len) {
+                log.warn("using the OS console host (executable path too long)", .{});
+                return null;
+            }
+
+            var dir_len: usize = len;
+            while (dir_len > 0) : (dir_len -= 1) {
+                const c = buf[dir_len - 1];
+                if (c == '\\' or c == '/') break;
+            } else {
+                log.warn("using the OS console host (executable path has no directory)", .{});
+                return null;
+            }
+
+            if (dir_len + name.len >= buf.len) {
+                log.warn("using the OS console host (directory path too long)", .{});
+                return null;
+            }
+            @memcpy(buf[dir_len..][0..name.len], name);
+            buf[dir_len + name.len] = 0;
+
+            const path = buf[0 .. dir_len + name.len :0];
+            return kernel32.LoadLibraryExW(
+                path.ptr,
+                null,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            ) orelse {
+                const err = GetLastError();
+                const attrs = kernel32.GetFileAttributesW(path.ptr);
+                if (attrs == INVALID_FILE_ATTRIBUTES) {
+                    log.info("using the OS console host (no bundled conpty.dll)", .{});
+                } else {
+                    log.warn("using the OS console host (conpty.dll did not load, error {})", .{
+                        @backingInt(err),
+                    });
+                }
+                return null;
+            };
+        }
+
+        pub const Owner = enum { bundled, os };
+
+        pub const PseudoConsole = struct {
+            handle: HPCON,
+            owner: Owner,
+        };
+
+        pub fn CreatePseudoConsole(
+            size: COORD,
+            hInput: HANDLE,
+            hOutput: HANDLE,
+            dwFlags: DWORD,
+            pc: *PseudoConsole,
+        ) HRESULT {
+            ensureLoaded();
+
+            if (funcs.create != &kernel32.CreatePseudoConsole) {
+                const unset: HPCON = @ptrFromInt(std.math.maxInt(usize));
+                pc.handle = unset;
+                const result = funcs.create(size, hInput, hOutput, dwFlags, &pc.handle);
+                if (result == S_OK) {
+                    pc.owner = .bundled;
+                    return result;
+                }
+                if (pc.handle != unset) funcs.close(pc.handle);
+                log.warn(
+                    "bundled conpty.dll create failed (0x{X:0>8}), using the OS console host",
+                    .{errorCode(result)},
+                );
+            }
+
+            const result = kernel32.CreatePseudoConsole(size, hInput, hOutput, dwFlags, &pc.handle);
+            pc.owner = .os;
+            return result;
+        }
+
+        pub fn releaseReference(pc: PseudoConsole) void {
+            if (pc.owner != .bundled) return;
+            ensureLoaded();
+            const release = funcs.release orelse return;
+            const result = release(pc.handle);
+            if (result < 0) log.warn("conpty release failed (0x{X:0>8})", .{errorCode(result)});
+        }
+
+        pub fn ResizePseudoConsole(pc: PseudoConsole, size: COORD) HRESULT {
+            ensureLoaded();
+            return switch (pc.owner) {
+                .bundled => funcs.resize(pc.handle, size),
+                .os => kernel32.ResizePseudoConsole(pc.handle, size),
+            };
+        }
+
+        pub fn ClosePseudoConsole(pc: PseudoConsole) void {
+            ensureLoaded();
+            switch (pc.owner) {
+                .bundled => funcs.close(pc.handle),
+                .os => kernel32.ClosePseudoConsole(pc.handle),
+            }
+        }
     };
 };
 
