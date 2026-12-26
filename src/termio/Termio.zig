@@ -537,7 +537,9 @@ pub fn resize(
         // Resizing the pty can immediately wake the shell with SIGWINCH.
         // Hold the same lock used by processOutput before notifying it, so
         // its redraw cannot be parsed against the old terminal dimensions.
-        try self.backend.resize(grid_size, size.terminal());
+        self.backend.resize(grid_size, size.terminal()) catch |err| {
+            log.warn("error resizing pty err={}", .{err});
+        };
 
         // Update the size of our terminal state
         try self.terminal.resize(
