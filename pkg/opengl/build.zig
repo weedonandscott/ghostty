@@ -19,5 +19,9 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .include_paths = &.{b.path("../../vendor/glad/include")},
+        .extra_args = if (target.result.os.tag == .windows)
+            &.{"-DEGL_NO_PLATFORM_SPECIFIC_TYPES"}
+        else
+            &.{},
     });
 }
