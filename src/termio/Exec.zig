@@ -1859,6 +1859,8 @@ fn execCommand(
     // the proper environment variables set, a login shell, and proper
     // hushlogin behavior.
     if (comptime builtin.target.os.tag.isDarwin()) darwin: {
+        if (command == .direct) break :darwin;
+
         const passwd = passwdpkg.get(alloc) catch |err| {
             log.warn("failed to read passwd, not using a login shell err={}", .{err});
             break :darwin;
@@ -1945,10 +1947,7 @@ fn execCommand(
         try args.append(alloc, username);
 
         switch (command) {
-            // Direct args can be passed directly to login, since
-            // login uses execvp we don't need to worry about PATH
-            // searching.
-            .direct => |v| try args.appendSlice(alloc, v),
+            .direct => unreachable,
 
             .shell => |v| {
                 // Use "exec" to replace the bash process with
@@ -2118,12 +2117,9 @@ test "execCommand darwin: direct command" {
         }
     });
 
-    try testing.expectEqual(5, result.len);
-    try testing.expectEqualStrings(result[0], "/usr/bin/login");
-    try testing.expectEqualStrings(result[1], "-flp");
-    try testing.expectEqualStrings(result[2], "testuser");
-    try testing.expectEqualStrings(result[3], "foo");
-    try testing.expectEqualStrings(result[4], "bar baz");
+    try testing.expectEqual(2, result.len);
+    try testing.expectEqualStrings(result[0], "foo");
+    try testing.expectEqualStrings(result[1], "bar baz");
 }
 
 test "execCommand: shell command, empty passwd" {
