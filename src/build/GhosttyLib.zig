@@ -56,6 +56,10 @@ pub fn initStatic(
     var lib_list = try deps.add(lib);
     try lib_list.append(b.allocator, lib.getEmittedBin());
 
+    if (deps.config.is_dep and !deps.config.emit_xcframework and !deps.config.emit_macos_app) {
+        b.installArtifact(lib);
+    }
+
     // Combine all archives into a single fat static library so
     // consumers only need to link one file.
     const combined = CombineArchivesStep.create(b, deps.config.target, "ghostty-internal", lib_list.items);
