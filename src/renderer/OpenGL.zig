@@ -33,6 +33,8 @@ pub const custom_shader_y_is_down = false;
 /// having to wait on the apprt consuming previous frames.
 pub const swap_chain_count = 3;
 
+pub const embedded = apprt.runtime == apprt.embedded;
+
 const log = std.log.scoped(.opengl);
 
 /// We require at least OpenGL 4.3
@@ -47,13 +49,30 @@ blending: configpkg.Config.AlphaBlending,
 /// The shared render device.
 device: *const Device,
 
-egl_context: *gl.egl.Context,
+egl_context: if (embedded) void else *gl.egl.Context,
+
+host: if (embedded) apprt.embedded.Platform.OpenGL else void,
 
 pub fn init(
     alloc: Allocator,
     device: *const Device,
     opts: rendererpkg.Options,
 ) !OpenGL {
+    if (comptime embedded) {
+        const host = switch (opts.rt_surface.platform) {
+            .opengl => |v| v,
+            else => return error.UnsupportedPlatform,
+        };
+        host.make_context_current(null);
+        return .{
+            .alloc = alloc,
+            .blending = opts.config.blending,
+            .device = device,
+            .egl_context = {},
+            .host = host,
+        };
+    }
+
     const display = device.display;
 
     // Bind to OpenGL API explicitly before we create the context,
@@ -86,10 +105,15 @@ pub fn init(
         .blending = opts.config.blending,
         .device = device,
         .egl_context = context,
+        .host = {},
     };
 }
 
 pub fn deinit(self: *OpenGL) void {
+    if (comptime embedded) {
+        self.* = undefined;
+        return;
+    }
     self.device.display.releaseCurrent();
     self.egl_context.destroy(self.device.display) catch {};
     self.* = undefined;
@@ -200,6 +224,12 @@ fn prepareContext(getProcAddress: anytype) !void {
 /// function pointers so all subsequent GL work on this thread is valid.
 pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
     _ = surface;
+    if (comptime embedded) {
+        self.host.make_context_current(self.host.gl_userdata);
+        errdefer self.host.make_context_current(null);
+        try prepareContext(self.host.get_proc_address);
+        return;
+    }
     try self.device.display.makeCurrent(null, null, self.egl_context);
     // Load our function pointers for this thread's threadlocal.
     try prepareContext(&gl.egl.getProcAddress);
@@ -209,6 +239,11 @@ pub fn threadEnter(self: *OpenGL, surface: *apprt.Surface) !void {
 /// thread; unbinds the context from this thread so it can be destroyed on
 /// the main thread.
 pub fn threadExit(self: *OpenGL) void {
+    if (comptime embedded) {
+        self.host.make_context_current(null);
+        gl.glad.unload();
+        return;
+    }
     self.device.display.releaseCurrent();
     gl.glad.unload();
 }
@@ -300,8 +335,33 @@ pub fn present(
     } };
 }
 
+pub fn presentToHost(self: *OpenGL, target: Target) !void {
+    try gl.disable(gl.c.GL_FRAMEBUFFER_SRGB);
+    defer gl.enable(gl.c.GL_FRAMEBUFFER_SRGB) catch |err| {
+        log.err("Error re-enabling GL_FRAMEBUFFER_SRGB, err={}", .{err});
+    };
+
+    const read_bind = try target.framebuffer.bind(.read);
+    defer read_bind.unbind();
+
+    try gl.blitFramebuffer(
+        0,
+        0,
+        @intCast(target.width),
+        @intCast(target.height),
+        0,
+        0,
+        @intCast(target.width),
+        @intCast(target.height),
+        .{ .color_buffer_bit = true },
+        .nearest,
+    );
+
+    self.host.swap_buffers(self.host.gl_userdata);
+}
+
 /// A finished frame exported for presentation by the apprt.
-pub const ExportedFrame = union(enum) {
+pub const ExportedFrame = if (embedded) void else union(enum) {
     dmabuf: Dmabuf,
     memory: Memory,
 

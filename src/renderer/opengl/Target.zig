@@ -24,6 +24,7 @@ const Allocator = std.mem.Allocator;
 const gl = @import("opengl");
 const egl = gl.egl;
 const Dmabuf = @import("../Dmabuf.zig");
+const OpenGL = @import("../OpenGL.zig");
 
 const log = std.log.scoped(.opengl);
 
@@ -44,8 +45,8 @@ texture: gl.Texture,
 /// A plain RGBA8 texture + framebuffer that we blit `texture` into for
 /// dma-buf export. Mesa can't export sRGB textures, so we blit the
 /// already-sRGB-encoded pixels into this non-sRGB texture and export it.
-export_texture: gl.Texture,
-export_framebuffer: gl.Framebuffer,
+export_texture: if (OpenGL.embedded) void else gl.Texture,
+export_framebuffer: if (OpenGL.embedded) void else gl.Framebuffer,
 
 /// Current width of this target.
 width: usize,
@@ -89,6 +90,15 @@ pub fn init(opts: Options) !Self {
             },
         }
     }
+
+    if (comptime OpenGL.embedded) return .{
+        .framebuffer = fbo,
+        .texture = texture,
+        .export_framebuffer = {},
+        .export_texture = {},
+        .width = opts.width,
+        .height = opts.height,
+    };
 
     // --- Export texture (plain RGBA8, for dma-buf export) ---
     const export_texture = try gl.Texture.create();
@@ -141,6 +151,7 @@ pub fn init(opts: Options) !Self {
 pub fn deinit(self: *Self) void {
     self.framebuffer.destroy();
     self.texture.destroy();
+    if (comptime OpenGL.embedded) return;
     self.export_framebuffer.destroy();
     self.export_texture.destroy();
 }

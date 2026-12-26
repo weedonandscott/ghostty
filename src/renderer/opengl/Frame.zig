@@ -60,6 +60,15 @@ pub fn complete(self: *const Self, sync: bool) void {
     // If there are any GL errors, consider the frame unhealthy.
     const health: Health = if (gl.errors.getError()) .healthy else |_| .unhealthy;
 
+    if (comptime OpenGL.embedded) {
+        gl.finish();
+        if (health == .healthy) self.renderer.api.presentToHost(self.target.*) catch |err| {
+            log.warn("failed to present render target: err={}", .{err});
+        };
+        self.renderer.frameCompleted(health);
+        return;
+    }
+
     // If the frame is healthy, draw it to an ExportedFrame
     // Then sync before exporting and pushing to the present queue.
     // The apprt pulls from this queue in its snapshot handler.
