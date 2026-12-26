@@ -77,6 +77,7 @@ pub const FALSE: windows.BOOL = .fromBool(false);
 pub const TRUE: windows.BOOL = .fromBool(true);
 
 // Bit-field and enum constant values
+pub const CP_ACP = 0;
 pub const CREATE_UNICODE_ENVIRONMENT = 0x00000400;
 pub const DELETE = 0x00010000;
 pub const ERROR_SUCCESS = 0;
@@ -297,6 +298,14 @@ pub const exp = struct {
         ) callconv(.winapi) ?FARPROC;
         pub extern "kernel32" fn FreeLibrary(hModule: HMODULE) callconv(.winapi) BOOL;
         pub extern "kernel32" fn GetFileAttributesW(lpFileName: LPCWSTR) callconv(.winapi) DWORD;
+        pub extern "kernel32" fn MultiByteToWideChar(
+            CodePage: UINT,
+            dwFlags: DWORD,
+            lpMultiByteStr: [*]const u8,
+            cbMultiByte: c_int,
+            lpWideCharStr: ?[*]u16,
+            cchWideChar: c_int,
+        ) callconv(.winapi) c_int;
     };
     pub const ntdll = struct {
         pub extern "ntdll" fn NtCreateFile(

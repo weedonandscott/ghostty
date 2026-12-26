@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_config = @import("build_config.zig");
 const build_options = @import("build_options");
 const cli = @import("cli.zig");
+const Command = @import("Command.zig");
 const internal_os = @import("os/main.zig");
 const fontconfig = @import("fontconfig");
 const glslang = @import("glslang");
@@ -66,14 +67,8 @@ pub fn init(opts: InitOpts) !void {
         },
         .args = switch (opts) {
             .main, .tool => |m| m.args,
-            // TODO: Using the C API from Windows is unsupported at this time.
-            //
-            // When do we plan on supporting Windows, it's recommended to
-            // ensure that the C API can take a UNICODE_STRING (aka []16, a
-            // WTF-16 string) so that it can just be passed into
-            // std.process.Args.Vector directly.
             .c => |c| .{ .vector = if (builtin.target.os.tag == .windows)
-                return error.UnsupportedOSForCApi
+                try windowsCommandLine(c.argc, c.argv)
             else
                 c.argv[0..c.argc] },
         },
@@ -223,6 +218,33 @@ pub fn init(opts: InitOpts) !void {
     if (self.resources_dir.app()) |v| internal_os.i18n.init(v) catch |err| {
         std.log.warn("failed to init i18n, translations will not be available err={}", .{err});
     };
+}
+
+fn windowsCommandLine(argc: usize, argv: [*][*:0]u8) ![:0]const u16 {
+    const alloc_ = std.heap.page_allocator;
+    var decoded: std.heap.ArenaAllocator = .init(alloc_);
+    defer decoded.deinit();
+    const argv_wtf8 = try alloc_.alloc([]const u8, argc);
+    defer alloc_.free(argv_wtf8);
+    for (argv_wtf8, argv[0..argc]) |*dst, src| {
+        dst.* = try windowsArgWtf8(decoded.allocator(), std.mem.span(src));
+    }
+    const line = try Command.windowsCreateCommandLine(alloc_, argv_wtf8);
+    defer alloc_.free(line);
+    return try std.unicode.wtf8ToWtf16LeAllocZ(alloc_, line);
+}
+
+fn windowsArgWtf8(arena: std.mem.Allocator, arg: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(arg)) return arg;
+    const windows = internal_os.windows;
+    const kernel32 = windows.exp.kernel32;
+    const len = std.math.cast(c_int, arg.len) orelse return error.Overflow;
+    const needed = kernel32.MultiByteToWideChar(windows.CP_ACP, 0, arg.ptr, len, null, 0);
+    if (needed == 0) return windows.unexpectedError(windows.GetLastError());
+    const wide = try arena.alloc(u16, @intCast(needed));
+    const written = kernel32.MultiByteToWideChar(windows.CP_ACP, 0, arg.ptr, len, wide.ptr, needed);
+    if (written == 0) return windows.unexpectedError(windows.GetLastError());
+    return std.unicode.wtf16LeToWtf8Alloc(arena, wide[0..@intCast(written)]);
 }
 
 /// Cleans up the global state. This doesn't _need_ to be called but
